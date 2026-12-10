@@ -4,7 +4,7 @@ This project uses `rich` and `pyfiglet` for terminal formatting. Please run it i
 
 1. Install the required libraries:
    ```bash
-   pip install rich pyfiglet
+   pip install mysql-connector-python rich pyfiglet matplotlib
    ```
 
 2. Run the code:
