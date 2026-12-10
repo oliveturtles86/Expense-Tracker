@@ -1,0 +1,297 @@
+#first run- pip install mysql-connector-python rich pyfiglet matplotlib
+
+import mysql.connector
+from datetime import date, datetime
+import hashlib
+import pyfiglet
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt, IntPrompt
+from rich.table import Table
+import matplotlib.pyplot as plot
+
+console = Console()
+CATEGORIES = ["Food", "Bills", "Travel", "Shopping", "Work", "Personal", "Other"]
+
+#----------------------------ESTABLISHING MYSQL CONNECTION--------------------------------
+try:
+    con = mysql.connector.connect(host="localhost", user="root", password="Aman@2000")
+except mysql.connector.Error:
+    raise SystemExit("Could not connect to MySQL- Connection Error")
+
+cur = con.cursor(buffered=True)
+
+cur.execute("CREATE DATABASE IF NOT EXISTS expense_tracker")
+cur.execute("USE expense_tracker")
+cur.execute("""CREATE TABLE IF NOT EXISTS users (
+                   id INT AUTO_INCREMENT PRIMARY KEY,
+                   username VARCHAR(50) NOT NULL UNIQUE,
+                   password_hash CHAR(64) NOT NULL)""")
+
+cur.execute("""CREATE TABLE IF NOT EXISTS expenses (
+                   id INT AUTO_INCREMENT PRIMARY KEY,
+                   user_id INT NOT NULL,
+                   type ENUM('debit', 'credit') NOT NULL,
+                   amount DECIMAL(10, 2) NOT NULL,
+                   category VARCHAR(30) NOT NULL,
+                   description VARCHAR(200),
+                   date DATE NOT NULL,
+                   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)""")
+
+BASE = "SELECT id, type, amount, category, description, date FROM expenses WHERE user_id = %s"
+
+#--------------------------HELPER FUNCTIONS---------------------------------
+
+def pause():
+    console.input("\n[dim]Press Enter to continue...[/]")
+
+def menu(title, options):
+    table = Table(title=title, show_header=False, border_style="cyan")
+    for i, option in enumerate(options, 1):
+        table.add_row(str(i), option)
+    console.print(table)
+    return int(Prompt.ask("Choose", choices=[str(i) for i in range(1, len(options) + 1)]))
+
+def ask_type(current=None):
+    kw = {"default": current} if current else {}
+    return Prompt.ask("Type", choices=["debit", "credit"], **kw)
+
+def ask_amount(label="Amount", current=None):
+    kw = {"default": str(current)} if current is not None else {}
+    while True:
+        try:
+            amount = float(Prompt.ask(label, **kw))
+        except ValueError:
+            amount = 0
+        if 0 < amount < 100000000:
+            return round(amount, 2)
+        console.print("[red]Enter a positive number, e.g. 250 or 99.50[/]")
+
+def ask_category(current=None):
+    console.print("   ".join(f"[cyan]{i}[/]. {c}" for i, c in enumerate(CATEGORIES, 1)))
+    kw = {"default": str(CATEGORIES.index(current) + 1)} if current else {}
+    pick = Prompt.ask("Category number", choices=[str(i) for i in range(1, len(CATEGORIES) + 1)], **kw)
+    return CATEGORIES[int(pick) - 1]
+
+def ask_date(default=None):
+    hint = "press Enter to keep current" if default else "press Enter for today"
+    while True:
+        raw = Prompt.ask(f"Date (yyyy-mm-dd) - {hint}", default=(default or date.today()).isoformat(), show_default=False)
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            console.print("[red]Use the format yyyy-mm-dd, e.g. 2026-12-06[/]")
+
+def ask_desc(current=""):
+    hint = "press Enter to keep current" if current else "press Enter to skip"
+    text = Prompt.ask(f"Description (optional) - {hint}", default=current, show_default=False)
+    return text.strip()[:200]
+
+def show_expenses(rows, title):
+    if not rows:
+        console.print(Panel("No expenses found.", border_style="gold1", expand=False))
+        return
+    table = Table("ID", "Date", "Type", "Category", "Description", "Amount", title=title, header_style="bold magenta", border_style="cyan")
+    credit = debit = 0
+    for id_, type_, amount, category, desc, d in rows:
+        if type_ == "credit":
+            credit += amount
+            colour = "green"
+        else:
+            debit += amount
+            colour = "red"
+        table.add_row(str(id_), str(d), type_.capitalize(), category.capitalize(), desc, f"{amount:,.2f}", style=colour)
+    console.print(table)
+    balance = credit - debit
+    colour = "green" if balance >= 0 else "red"
+    console.print(Panel(f"[green]Credit: {credit:,.2f}[/]    [red]Debit: {debit:,.2f}[/]    "
+                        f"[{colour}]Balance: {balance:,.2f}[/]",
+                        title="---Totals---", border_style="gold1", expand=False))
+
+#-------------------------REGISTER AND LOGIN---------------------------------------
+
+def register():
+    username = Prompt.ask("Choose a username(can contain letters/numbers/symbols,etc)").strip()
+    password = Prompt.ask("Choose a password", password=True)
+    if not username or len(username) > 50 or not password:
+        console.print("[red]Username (max 50 characters) and password can't be empty.[/]")
+    elif " " in username or " " in password:
+        console.print("[red]Username and password can't have spaces.[/]")
+    else:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        if cur.fetchone():
+            console.print("[red]That username is already taken.[/]")
+        else:
+            hashed = hashlib.sha256(password.encode()).hexdigest()
+            cur.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s)", (username, hashed))
+            con.commit()
+            console.print("[green]Account created! You can log in now.[/]")
+    pause()
+
+def login():
+    for attempt in range(3):
+        username = Prompt.ask("Username").strip()
+        password = Prompt.ask("Password", password=True)
+        hashed = hashlib.sha256(password.encode()).hexdigest()
+        cur.execute("SELECT id FROM users WHERE username = %s AND password_hash = %s", (username, hashed))
+        row = cur.fetchone()
+        if row:
+            user_menu(row[0], username)
+            return
+        console.print(f"[red]Wrong username or password. {2 - attempt} attempt(s) left.[/]")
+    pause()
+
+#--------------------------------ACTIONS--------------------------------------------
+
+def add(uid):
+    type_ = ask_type()
+    amount = ask_amount()
+    category = ask_category()
+    desc = ask_desc()
+    d = ask_date()
+    cur.execute("INSERT INTO expenses (user_id, type, amount, category, description, date) VALUES (%s, %s, %s, %s, %s, %s)", (uid, type_, amount, category, desc, d))
+    con.commit()
+    console.print("[green]Expense added.[/]")
+    pause()
+
+def view(uid):
+    while True:
+        console.clear()
+        choice = menu("View expenses", ["All", "Type", "Category", "Amount", "Date", "Back"])
+        if choice == 6:
+            return
+
+        if choice == 1:
+            cur.execute(BASE + " ORDER BY date DESC, id DESC", (uid,))
+            title = "All expenses"
+
+        elif choice == 2:
+            t = ask_type()
+            cur.execute(BASE + " AND type = %s ORDER BY date DESC, id DESC", (uid, t))
+            title = f"{t.capitalize()} expenses"
+
+        elif choice == 3:
+            c = ask_category()
+            cur.execute(BASE + " AND category = %s ORDER BY date DESC, id DESC", (uid, c))
+            title = f"{c.capitalize()} expenses"
+
+        elif choice == 4:
+            how = menu("Amount filter", ["Highest", "Lowest", "Range (min to max)"])
+            which = Prompt.ask("Which type - press Enter for both", choices=["debit", "credit", "both"], default="both", show_default=False)            
+            t1, t2 = ("debit", "credit") if which == "both" else (which, which)
+            if how == 3:
+                low = ask_amount("Minimum amount")
+                high = ask_amount("Maximum amount")
+                cur.execute(BASE + " AND type IN (%s, %s) AND amount BETWEEN %s AND %s ORDER BY amount DESC", (uid, t1, t2, low, high))
+                title = f"Amounts from {low:,.2f} to {high:,.2f} ({which})"
+            elif how == 1:
+                cur.execute(BASE + " AND type IN (%s, %s) ORDER BY amount DESC LIMIT 1", (uid, t1, t2))
+                title = f"Highest ({which})"
+            else:
+                cur.execute(BASE + " AND type IN (%s, %s) ORDER BY amount ASC LIMIT 1", (uid, t1, t2))
+                title = f"Lowest ({which})"
+                
+        else:
+            d = ask_date()
+            cur.execute(BASE + " AND date = %s ORDER BY id", (uid, d))
+            title = f"Expenses on {d}"
+        show_expenses(cur.fetchall(), title)
+        pause()
+
+def edit(uid):
+    cur.execute(BASE + " ORDER BY date DESC, id DESC", (uid,))
+    rows = cur.fetchall()
+    show_expenses(rows, "Your expenses")
+    if not rows:
+        return pause()
+    exp_id = IntPrompt.ask("\nID of the expense to edit")
+    cur.execute(BASE + " AND id = %s", (uid, exp_id))
+    row = cur.fetchone()
+    if not row:
+        console.print("[red]No expense with that ID.[/]")
+        return pause()
+    _, type_, amount, category, desc, d = row
+    console.print("[dim]Press Enter to keep the current value.[/]")
+    type_ = ask_type(type_)
+    amount = ask_amount(current=amount)
+    category = ask_category(category)
+    desc = ask_desc(desc or "")
+    d = ask_date(d)
+    cur.execute("UPDATE expenses SET type=%s, amount=%s, category=%s, description=%s, date=%s WHERE id=%s AND user_id=%s", (type_, amount, category, desc, d, exp_id, uid))
+    con.commit()
+    console.print("[green]Expense updated.[/]")
+    pause()
+
+def delete(uid):
+    cur.execute(BASE + " ORDER BY date DESC, id DESC", (uid,))
+    rows = cur.fetchall()
+    show_expenses(rows, "Your expenses")
+    if not rows:
+        return pause()
+    exp_id = IntPrompt.ask("\nID of the expense to delete")
+    cur.execute(BASE + " AND id = %s", (uid, exp_id))
+    row = cur.fetchone()
+    if not row:
+        console.print("[red]No expense with that ID.[/]")
+    else:
+        show_expenses([row], "You are about to delete")
+        if Prompt.ask("Delete this expense? Press Enter to cancel", choices=["y", "n"], default="n", show_default=False) == "y":            
+            cur.execute("DELETE FROM expenses WHERE id = %s AND user_id = %s", (exp_id, uid))
+            con.commit()
+            console.print("[green]Expense deleted.[/]")
+        else:
+            console.print("Cancelled.")
+    pause()
+
+def summary(uid):
+    cur.execute("SELECT type, SUM(amount) FROM expenses WHERE user_id = %s GROUP BY type", (uid,))
+    totals = dict(cur.fetchall())
+    credit, debit = totals.get("credit", 0), totals.get("debit", 0)
+    balance = credit - debit
+    colour = "green" if balance >= 0 else "red"
+    console.print(Panel(f"[green]Total credit: {credit:,.2f}[/]\n"
+                    f"[red]Total debit:  {debit:,.2f}[/]\n"
+                    f"[{colour}]Balance:      {balance:,.2f}[/]",
+                    title="Summary", border_style="gold1", expand=False))
+
+    cur.execute("SELECT category, SUM(amount) FROM expenses WHERE user_id = %s AND type = 'debit' GROUP BY category ORDER BY SUM(amount) DESC", (uid,))
+    rows = cur.fetchall()
+    if rows:
+        plot.pie([float(t) for c, t in rows], labels=[c.capitalize() for c, t in rows], autopct="%1.0f%%")
+        plot.title("Spending by category")
+        plot.show()
+    pause()
+
+def user_menu(uid, username):
+    while True:
+        console.clear()
+        console.print(Panel(f"Logged in as [bright_magenta]{username}[/]", border_style="cyan", expand=False))
+        choice = menu("Main menu", ["Add expense", "View expenses", "Edit expense", "Delete expense", "Summary", "Back"])
+        if choice == 1:
+            add(uid)
+        elif choice == 2:
+            view(uid)
+        elif choice == 3:
+            edit(uid)
+        elif choice == 4:
+            delete(uid)
+        elif choice == 5:
+            summary(uid)
+        else:
+            console.print("[spring_green1]Returning to main menu...[/]")
+            return
+
+# ---------------------START SCREEN----------------------------------
+
+while True:
+    console.clear()
+    console.print()
+    console.print(pyfiglet.figlet_format("EXPENSE TRACKER", font="ansi_shadow", width=200),style="spring_green1")
+    choice = menu("Welcome", ["Register", "Login", "Exit"])
+    if choice == 1:
+        register()
+    elif choice == 2:
+        login()
+    else:
+        console.print("[spring_green1]Thank You for using Expense Tracker, Goodbye![/]")
+        break
